@@ -2,17 +2,21 @@
 
 # rust_sweep: frees the disk space Rust builds leave behind, recursively.
 #
-# Finds every Cargo target/ folder under the given folders (nested projects and
-# workspaces included) and in each one:
+# Finds every Cargo target/ folder under the given folders (nested projects, workspaces
+# and git worktrees included). Projects touched in the last --idle hours are left alone:
+# a source file or a build newer than that, or a program running from target/. In the rest:
 #   1. deletes the debug builds (target/debug and target/<triple>/debug)
-#   2. with cargo-sweep installed (cargo install cargo-sweep), deletes release
-#      artifacts built by Rust toolchains that are no longer installed, and those no
-#      build has used in the last --days days. The current release binaries stay.
+#   2. deletes what release builds leave behind (deps, build, incremental, .fingerprint)
+#      and the generated docs (target/doc)
+# What stays: the finished release binaries and libraries, examples, app bundles,
+# packaged crates and benchmark history. The next build starts from scratch.
+# It ends with the list of the projects it cleaned, with the branch of those that are git
+# worktrees, to see which of them can be removed.
 #
 # Meant to run unattended, e.g. from .bash_profile in the background:
 #   (rust_sweep --quiet --every 12 ~/workspace >> ~/.cache/rust_sweep/log 2>&1 &)
 rust_sweep() {
-    local days=2 every_hours=0 dry_run=0 quiet=0 notify=0 min_idle_minutes=15
+    local every_hours=0 dry_run=0 quiet=0 notify=0 idle_hours=12
     local dirs=()
     local state_dir="${HOME}/.cache/rust_sweep"
 
@@ -21,18 +25,19 @@ rust_sweep() {
             -n|--dry-run) dry_run=1; shift ;;
             -q|--quiet) quiet=1; shift ;;
             --notify) notify=1; shift ;;
-            -d|--days) days="$2"; shift 2 ;;
             -e|--every) every_hours="$2"; shift 2 ;;
+            -i|--idle) idle_hours="$2"; shift 2 ;;
             -h|--help)
                 echo "Usage: rust_sweep [OPTIONS] [folder1] [folder2]..."
                 echo ""
-                echo "Deletes Rust debug builds and stale release artifacts in every Cargo"
+                echo "Deletes Rust debug builds, release leftovers and generated docs in every Cargo"
                 echo "target/ folder found under the given folders (default: the current one)."
+                echo "Finished release binaries, app bundles and packaged crates stay."
                 echo ""
                 echo "Options:"
-                echo "  -d, --days N    Keep release artifacts used in the last N days (default 2)."
                 echo "  -e, --every H   Do nothing if the last sweep was less than H hours ago,"
                 echo "                  so it can run every time a terminal opens (default 0: always run)."
+                echo "  -i, --idle H    Only clean projects not touched in the last H hours (default 12)."
                 echo "  -n, --dry-run   Only show what would be deleted."
                 echo "  -q, --quiet     Only print what was deleted and a one-line summary."
                 echo "      --notify    Also tell the terminal it was started from when a sweep starts"
@@ -40,8 +45,8 @@ rust_sweep() {
                 echo "                  output going to a log."
                 echo "  -h, --help      Show this help message."
                 echo ""
-                echo "A target/ folder written to in the last ${min_idle_minutes} minutes is skipped, since a"
-                echo "build may be running in it."
+                echo "A project counts as touched when one of its files or anything in its target/ was"
+                echo "written in that time. One with a program running from target/ is never cleaned."
                 return 0
                 ;;
             -*)
@@ -52,6 +57,12 @@ rust_sweep() {
         esac
     done
     [ ${#dirs[@]} -eq 0 ] && dirs=(".")
+    # A typo must not turn into "clean everything"
+    if ! [[ "$idle_hours" =~ ^[1-9][0-9]*$ ]]; then
+        echo "Error: --idle needs a whole number of hours, 1 or more" >&2
+        return 1
+    fi
+    local idle_minutes=$((10#$idle_hours * 60))
 
     say() { [ "$quiet" -eq 0 ] && echo "$@"; }
     # --notify: write to the terminal itself, since stdout may be going to a log. If the
@@ -86,52 +97,68 @@ rust_sweep() {
         fi
     fi
 
-    local have_sweep=0
-    if cargo sweep --version >/dev/null 2>&1; then
-        have_sweep=1
-    else
-        say "rust_sweep: cargo-sweep not found (cargo install cargo-sweep), only deleting debug builds."
-    fi
-
     local start_kb end_kb freed_kb=0 freed_mb
     start_kb=$(df -k / | awk 'NR==2 {print $4}')
     tell "rust_sweep: cleaning Rust builds under ${dirs[*]/#$HOME/~} in the background (log: ~/.cache/rust_sweep/log)"
     [ "$dry_run" -eq 1 ] && say "rust_sweep: dry run, nothing will be deleted."
     say "rust_sweep: $(date)"
 
-    local dir target debug size_kb
+    # Programs running now, to leave alone the target/ folders they run from
+    local running=""
+    command -v lsof >/dev/null 2>&1 && running=$(lsof -w -n -P -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | sort -u)
+
+    local dir target project junk size_kb found branch
+    local cleaned=()
     for dir in "${dirs[@]}"; do
+        # Full paths, to compare with the running programs and to list at the end
+        dir=$(cd "$dir" 2>/dev/null && pwd -P) || { echo "rust_sweep: can't open a folder, skipping it" >&2; continue; }
         # Cargo writes a CACHEDIR.TAG in every target/ folder it creates, which tells
         # them apart from folders that just happen to be called "target". Don't descend
         # into a target/ we found, node_modules/ or .git/: they never hold Rust projects.
         while IFS= read -r -d '' target; do
-            if [ -n "$(find "$target" -maxdepth 2 -mmin -"$min_idle_minutes" -print -quit 2>/dev/null)" ]; then
-                say "  [BUSY]    ${target} was written to in the last ${min_idle_minutes} minutes, skipping"
+            project="${target%/target}"
+            if grep -qF -- "${target}/" <<< "$running"; then
+                say "  [RUNNING] ${project} has a program running from target/, skipping"
                 continue
             fi
-
-            # 1. Debug builds: target/debug, and target/<triple>/debug for cross builds
-            for debug in "$target"/debug "$target"/*/debug; do
-                [ -d "$debug" ] || continue
-                size_kb=$(du -sk "$debug" | cut -f1)
-                freed_kb=$((freed_kb + size_kb))
-                echo "  [DEBUG]   $((size_kb / 1024)) MB ${debug}"
-                [ "$dry_run" -eq 0 ] && rm -rf "$debug"
-            done
-
-            # 2. Release artifacts from uninstalled toolchains, then unused ones.
-            # cargo sweep takes the project folder that holds target/.
-            if [ "$have_sweep" -eq 1 ]; then
-                local sweep_args=()
-                [ "$dry_run" -eq 1 ] && sweep_args+=(--dry-run)
-                { cargo sweep --installed "${sweep_args[@]}" "${target%/target}" 2>&1
-                  cargo sweep --time "$days" "${sweep_args[@]}" "${target%/target}" 2>&1; } |
-                    grep -E "(Cleaned|Would clean:) [0-9]" | grep -v " 0.00 B" |
-                    sed "s|^\[INFO\] |  [RELEASE] |"
+            # Touched: any file written in target/, or in the project outside of nested target/ folders
+            # (those are projects of their own), .git/ and node_modules/
+            if [ -n "$(find "$target" -mmin -"$idle_minutes" -print -quit 2>/dev/null)" ] ||
+               [ -n "$(find "$project" \( -name target -o -name .git -o -name node_modules \) -prune -o \
+                            -type f ! -name .DS_Store -mmin -"$idle_minutes" -print -quit 2>/dev/null)" ]; then
+                say "  [ACTIVE]  ${project} was touched in the last ${idle_hours} hours, skipping"
+                continue
             fi
+            # target/release, and target/<triple>/release for cross builds. Only what Cargo can
+            # build again: never the files right inside release/, which are the finished ones.
+            found=0
+            for junk in "$target"/debug "$target"/*/debug "$target"/doc \
+                        "$target"/release/{deps,build,incremental,.fingerprint} \
+                        "$target"/*/release/{deps,build,incremental,.fingerprint}; do
+                [ -d "$junk" ] && [ ! -L "$junk" ] || continue
+                size_kb=$(du -sk "$junk" | cut -f1)
+                freed_kb=$((freed_kb + size_kb))
+                found=1
+                echo "  [DELETE]  $((size_kb / 1024)) MB ${junk}"
+                [ "$dry_run" -eq 0 ] && rm -rf "$junk"
+            done
+            [ "$found" -eq 1 ] && cleaned+=("$project")
         done < <(find "$dir" \( -name node_modules -o -name .git \) -prune -o \
                       -type d -name target -exec test -f {}/CACHEDIR.TAG \; -print0 -prune 2>/dev/null)
     done
+
+    if [ ${#cleaned[@]} -gt 0 ]; then
+        [ "$dry_run" -eq 1 ] && echo "Projects that would be cleaned:" || echo "Projects cleaned:"
+        for project in "${cleaned[@]}"; do
+            branch=""
+            # In a linked worktree the git dir is not the repository's common one
+            if [ "$(git -C "$project" rev-parse --git-dir 2>/dev/null)" != "$(git -C "$project" rev-parse --git-common-dir 2>/dev/null)" ] &&
+               [[ "$(git -C "$project" rev-parse --absolute-git-dir 2>/dev/null)" == */worktrees/* ]]; then
+                branch=" (git worktree, branch $(git -C "$project" symbolic-ref --short -q HEAD || echo "detached"))"
+            fi
+            echo "  ${project}${branch}"
+        done
+    fi
 
     if [ "$dry_run" -eq 0 ]; then
         date +%s > "$stamp"
@@ -141,7 +168,7 @@ rust_sweep() {
         echo "rust_sweep: $(date "+%F %R") done, freed ${freed_mb} MB ($(( end_kb / 1024 / 1024 )) GB free)"
         tell "rust_sweep: done, freed ${freed_mb} MB ($(( end_kb / 1024 / 1024 )) GB free)"
     else
-        say "rust_sweep: dry run done, debug builds alone would free $((freed_kb / 1024)) MB"
+        say "rust_sweep: dry run done, would free about $((freed_kb / 1024)) MB"
     fi
 }
 
