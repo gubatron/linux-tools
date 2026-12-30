@@ -1,0 +1,438 @@
+#!/bin/bash
+# backup-home: copies your home folder to another computer over SSH, for example
+# a NAS or a Linux server. rsync runs on both ends, so after the first backup
+# only changes cross the network. Caches and files that can be rebuilt stay out.
+# Works on macOS and Linux. For a full-screen progress view: backup-home-tui.
+#
+#   backup-home            run a backup
+#   backup-home -n         dry run: list what would be copied, copy nothing
+#   backup-home --check    check the settings and the connection, copy nothing
+#   backup-home --status   show how the last backup ended
+#   backup-home --progress print rsync's whole-backup progress on stdout (for
+#                          backup-home-tui); combine with -n
+#
+# Settings are environment variables. These two are required:
+#   BACKUP_HOME_SERVER     how you log in to the other computer: user@host, or a
+#                          Host of your ~/.ssh/config
+#   BACKUP_HOME_FOLDER     full path of the folder there that holds the backup
+# These are optional:
+#   BACKUP_HOME_KEEP_DAYS  days to keep replaced and deleted files (default 90)
+#   BACKUP_HOME_SOURCE     the folder to back up (default: your home folder)
+#   BACKUP_HOME_EXCLUDES   file with the rsync filter rules of what to leave out
+#                          (default ~/.config/backup-home/excludes, created on
+#                          the first run; edit it as you like)
+#   BACKUP_HOME_LOGS       folder of the logs (default ~/Library/Logs/backup-home
+#                          on macOS, ~/.local/state/backup-home elsewhere)
+#   BACKUP_HOME_RSYNC      the rsync to run here, 3.1 or newer
+#   BACKUP_HOME_REMOTE_RSYNC  the rsync to run on the server (default: rsync)
+#
+# Layout on the server:
+#   $BACKUP_HOME_FOLDER/home/                mirror of your home folder
+#   $BACKUP_HOME_FOLDER/changed/YYYY-MM-DD/  files that a backup of that day
+#                                            replaced or saw deleted
+#   $BACKUP_HOME_FOLDER/last-run.txt         when the last backup ended and how
+#
+# Created by Angel Leon (@gubatron). MIT License.
+
+set -u
+
+DRY=0
+PROGRESS=0
+ACTION=backup
+for arg in "$@"; do
+  case "$arg" in
+    -n|--dry-run) DRY=1 ;;
+    --progress) PROGRESS=1 ;;
+    --check) ACTION=check ;;
+    --status) ACTION=status ;;
+    -h|--help) awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"; exit 0 ;;
+    *) echo "unknown option: $arg (try --help)" >&2; exit 2 ;;
+  esac
+done
+
+MAC=0
+[ "$(uname -s)" = Darwin ] && MAC=1
+
+# fail TITLE: prints it with the explanation on stdin, and ends.
+fail() {
+  { echo; echo "backup-home: $1"; echo; cat; echo; } >&2
+  exit 2
+}
+
+# ---- settings -------------------------------------------------------------
+
+SERVER="${BACKUP_HOME_SERVER:-}"
+FOLDER="${BACKUP_HOME_FOLDER:-}"
+KEEP_DAYS="${BACKUP_HOME_KEEP_DAYS:-90}"
+SOURCE="${BACKUP_HOME_SOURCE:-$HOME}"
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/backup-home"
+FILTER="${BACKUP_HOME_EXCLUDES:-$CONF_DIR/excludes}"
+if [ "$MAC" = 1 ]; then
+  LOG_DIR="${BACKUP_HOME_LOGS:-$HOME/Library/Logs/backup-home}"
+else
+  LOG_DIR="${BACKUP_HOME_LOGS:-${XDG_STATE_HOME:-$HOME/.local/state}/backup-home}"
+fi
+REMOTE_RSYNC="${BACKUP_HOME_REMOTE_RSYNC:-rsync}"
+LOCK="$CONF_DIR/lock"
+
+if [ -z "$SERVER" ] || [ -z "$FOLDER" ]; then
+  case "${SHELL:-}" in
+    */zsh) profile="~/.zshrc" ;;
+    */bash) if [ "$MAC" = 1 ]; then profile="~/.bash_profile"; else profile="~/.bashrc"; fi ;;
+    *) profile="your shell's startup file" ;;
+  esac
+  mark_server="MISSING"; [ -n "$SERVER" ] && mark_server="ok: $SERVER"
+  mark_folder="MISSING"; [ -n "$FOLDER" ] && mark_folder="ok: $FOLDER"
+  fail "welcome! Tell me where to put your backup first." <<END
+It copies your home folder to another computer that you can reach with SSH,
+such as a NAS or a Linux server. Two environment variables say where:
+
+  BACKUP_HOME_SERVER   [$mark_server]
+      How you log in to that computer: user@host, or a Host of ~/.ssh/config.
+
+  BACKUP_HOME_FOLDER   [$mark_folder]
+      The full path of a folder on that computer. It is created if needed.
+      Use a different folder for each computer that you back up.
+
+1. Add these lines to $profile, with your own values:
+
+     export BACKUP_HOME_SERVER="me@nas.local"
+     export BACKUP_HOME_FOLDER="/volume1/backups/my-laptop"
+
+2. Open a new terminal and check that everything is ready:
+
+     backup-home --check
+
+3. See what would be copied, without copying anything:
+
+     backup-home -n
+
+Optional: replaced and deleted files stay on the server for 90 days. To keep
+them for a year:  export BACKUP_HOME_KEEP_DAYS=365
+All the settings:  backup-home --help
+END
+fi
+
+case "$SERVER" in
+  -*|*[!A-Za-z0-9@._-]*)
+    fail "BACKUP_HOME_SERVER does not look right: $SERVER" <<'END'
+It must be user@host or a Host of your ~/.ssh/config, for example:
+
+  export BACKUP_HOME_SERVER="me@nas.local"
+
+The folder goes in BACKUP_HOME_FOLDER. For another port or key, add a Host for
+this server to ~/.ssh/config and use its name here.
+END
+    ;;
+esac
+
+while [ "${FOLDER%/}" != "$FOLDER" ]; do FOLDER="${FOLDER%/}"; done
+case "/$FOLDER/" in
+  //|*/../*|*/./*|*[[:space:]\'\"\\\$\`\*\?\[\;\&\|\<\>\(\)]*) good=0 ;;
+  //*) good=1 ;;
+  *) good=0 ;;
+esac
+if [ "$good" = 0 ]; then
+  fail "BACKUP_HOME_FOLDER does not look right: ${BACKUP_HOME_FOLDER}" <<'END'
+It must be the full path of a folder on the server. It starts with / and has no
+spaces, quotes or other special characters. "~" does not work here. For example:
+
+  export BACKUP_HOME_FOLDER="/volume1/backups/my-laptop"
+END
+fi
+
+case "$KEEP_DAYS" in
+  ''|*[!0-9]*)
+    fail "BACKUP_HOME_KEEP_DAYS must be a number of days, not: $KEEP_DAYS" <<'END'
+It says how long replaced and deleted files stay on the server. For example:
+
+  export BACKUP_HOME_KEEP_DAYS=90
+END
+    ;;
+esac
+
+SOURCE="${SOURCE%/}"
+if [ ! -d "$SOURCE" ]; then
+  fail "the folder to back up does not exist: $SOURCE" <<'END'
+Correct BACKUP_HOME_SOURCE, or remove it to back up your home folder:
+
+  unset BACKUP_HOME_SOURCE
+END
+fi
+
+# UseKeychain: a scheduled run on macOS has no unlocked ssh-agent, so the
+# Keychain gives the passphrase of the key. Other systems ignore it.
+SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR -o IgnoreUnknown=UseKeychain -o UseKeychain=yes)
+
+if [ "$ACTION" = status ]; then
+  "${SSH[@]}" "$SERVER" "cat '$FOLDER/last-run.txt'" 2>/dev/null ||
+    echo "no backup has finished yet, or $SERVER does not answer (try backup-home --check)"
+  last=$(ls -t "$LOG_DIR"/*.log 2>/dev/null | head -1)
+  [ -n "$last" ] && echo "last log: $last"
+  exit 0
+fi
+
+# ---- the tools, here and on the server --------------------------------------
+
+# Whether $1 is an rsync that knows --info=progress2. The one of macOS does not.
+good_rsync() { command -v "$1" >/dev/null 2>&1 && "$1" --info=help >/dev/null 2>&1; }
+
+RSYNC=""
+for candidate in ${BACKUP_HOME_RSYNC:+"$BACKUP_HOME_RSYNC"} rsync /opt/homebrew/bin/rsync /usr/local/bin/rsync /opt/local/bin/rsync; do
+  if good_rsync "$candidate"; then RSYNC="$candidate"; break; fi
+  [ -n "${BACKUP_HOME_RSYNC:-}" ] && break
+done
+if [ -z "$RSYNC" ]; then
+  fail "it needs rsync 3.1 or newer on this computer." <<'END'
+The rsync that comes with macOS is too old. Install the current one:
+
+  macOS:          brew install rsync
+  Debian, Ubuntu: sudo apt install rsync
+  Fedora:         sudo dnf install rsync
+
+If it is in an unusual place, say where:
+
+  export BACKUP_HOME_RSYNC="/path/to/rsync"
+END
+fi
+
+# Creates the folders on the server, and explains what to do when that fails.
+connect() {
+  local make="mkdir -p '$FOLDER/home' '$FOLDER/changed'" error
+  [ "$ACTION" = check ] && make=true
+  if error=$("${SSH[@]}" "$SERVER" "command -v '$REMOTE_RSYNC' >/dev/null || { echo NO-RSYNC >&2; exit 1; }; $make" 2>&1 >/dev/null); then
+    return
+  fi
+  case "$error" in
+    *NO-RSYNC*)
+      fail "$SERVER has no rsync." <<END
+Install it there (on a NAS, turn on its rsync service). If it is installed in an
+unusual place, say where:
+
+  export BACKUP_HOME_REMOTE_RSYNC="/path/to/rsync"
+END
+      ;;
+    *"Permission denied (publickey"*|*"Permission denied (password"*|*"Permission denied (keyboard"*|*"Too many authentication"*)
+      fail "$SERVER does not let this computer in without a password." <<END
+Backups run unattended, so they log in with an SSH key. To set it up once:
+
+  ssh-keygen -t ed25519        # only if you have no key yet
+  ssh-copy-id $SERVER
+
+If your key has a passphrase, unlock it with:
+
+  ssh-add                      # on macOS: ssh-add --apple-use-keychain
+
+Then this must log in without asking for anything:  ssh $SERVER
+END
+      ;;
+    *"Host key verification failed"*)
+      fail "this computer does not know $SERVER yet, or its identity changed." <<END
+Log in once by hand, and read what SSH says before you accept:
+
+  ssh $SERVER
+END
+      ;;
+    *"Permission denied"*|*"Read-only file system"*|*"annot create directory"*)
+      fail "$SERVER does not let you create $FOLDER." <<END
+It said: $error
+
+Choose a folder where you can write in BACKUP_HOME_FOLDER, or create this one
+there and make your user its owner.
+END
+      ;;
+    *)
+      fail "cannot connect to $SERVER." <<END
+SSH said: ${error:-nothing}
+
+Is it on and in the same network (or VPN)? Is BACKUP_HOME_SERVER right?
+Try it by hand:  ssh $SERVER
+END
+      ;;
+  esac
+}
+
+if [ "$ACTION" = check ]; then
+  connect
+  echo "Everything is ready."
+  echo "  from      $SOURCE"
+  echo "  to        $SERVER:$FOLDER"
+  echo "  old files kept $KEEP_DAYS days"
+  echo "  left out  $FILTER$( [ -f "$FILTER" ] || echo ' (created on the first run)')"
+  echo "  logs      $LOG_DIR"
+  echo "Next: backup-home -n shows what would be copied."
+  exit 0
+fi
+
+# ---- what to leave out ------------------------------------------------------
+
+mkdir -p "$CONF_DIR" "$LOG_DIR" "$(dirname "$FILTER")" || exit 1
+
+if [ ! -f "$FILTER" ]; then
+  cat > "$FILTER" <<'EOF_RULES'
+# rsync filter rules for backup-home. Paths starting with / are relative to the
+# folder that is backed up. "- PATTERN" leaves it out, "+ PATTERN" keeps it in
+# (the first match wins).
+
+# macOS caches, logs, indexes and trash
+- /.Trash/
+- /Library/Caches/
+- /Library/Logs/
+- /Library/Metadata/CoreSpotlight/
+- /Library/Trial/
+- /Library/Biome/
+- /Library/Containers/*/Data/Library/Caches/
+- /Library/Group Containers/*/Library/Caches/
+- /Library/Application Support/Caches/
+- /Library/Application Support/*/Cache/
+- /Library/Application Support/*/Caches/
+- /Library/Application Support/*/Code Cache/
+- /Library/Application Support/*/GPUCache/
+- /Library/Application Support/*/*/Cache/
+- /Library/Application Support/*/*/Code Cache/
+- /Library/Application Support/*/*/Service Worker/CacheStorage/
+# iCloud Drive is already in iCloud; reading it would download every file
+- /Library/Mobile Documents/
+# Linux caches and trash
+- /.cache/
+- /.local/share/Trash/
+- /.var/app/*/cache/
+- /snap/*/*/.cache/
+# virtual disks, simulators and SDKs: rebuilt or downloaded again
+- /Library/Containers/com.docker.docker/
+- /.local/share/docker/
+- /.local/share/containers/storage/
+- /Library/Developer/Xcode/DerivedData/
+- /Library/Developer/Xcode/iOS DeviceSupport/
+- /Library/Developer/CoreSimulator/
+- /Library/Android/sdk/
+- /Android/Sdk/
+- /.android/avd/
+# caches and toolchains of developer tools: downloaded again on demand
+- /.npm/
+- /.pnpm-store/
+- /Library/pnpm/store/
+- /.gradle/caches/
+- /.gradle/wrapper/dists/
+- /.gradle/daemon/
+- /.gradle/native/
+- /.gradle/jdks/
++ /.gradle/
+- /.m2/repository/
+- /.cargo/registry/
+- /.cargo/git/
+- /.rustup/
+- /go/pkg/mod/
+- /.pub-cache/
+- /.elan/
+# downloaded AI models
+- /.ollama/models/
+- /.lmstudio/models/
+# build output inside projects
+- node_modules/
+- target/debug/
+- target/release/
+- target/*/debug/
+- target/*/release/
+- target/doc/
+- .gradle/
+- __pycache__/
+- .venv/
+- .DS_Store
+
+# add your own below, for example:
+# - /Downloads/huge-folder/
+EOF_RULES
+  echo "Created $FILTER: it says what is left out of the backup. Edit it as you like."
+fi
+
+# ---- the backup -------------------------------------------------------------
+
+DAY=$(date +%Y-%m-%d)
+LOG="$LOG_DIR/$(date +%Y-%m-%d_%H%M%S)$( [ "$DRY" = 1 ] && echo -dry-run).log"
+
+say() { echo "$(date '+%F %T') $*" | tee -a "$LOG"; }
+notify() {
+  if [ "$MAC" = 1 ]; then
+    osascript -e "display notification \"$1\" with title \"backup-home\""
+  elif command -v notify-send; then
+    notify-send backup-home "$1"
+  fi >/dev/null 2>&1 || true
+}
+
+# one backup at a time
+if ! mkdir "$LOCK" 2>/dev/null; then
+  pid=$(cat "$LOCK/pid" 2>/dev/null)
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    echo "a backup is already running (pid $pid)" >&2; exit 1
+  fi
+  rm -rf "$LOCK"; mkdir "$LOCK" || exit 1
+fi
+echo $$ > "$LOCK/pid"
+trap 'rm -rf "$LOCK"' EXIT
+
+if ! problem=$( (connect) 2>&1 ); then
+  echo "$problem" >> "$LOG"
+  echo "$problem" >&2
+  notify "Backup failed: cannot use $SERVER. The log says how to fix it."
+  exit 1
+fi
+
+say "backup of $SOURCE to $SERVER:$FOLDER/home$( [ "$DRY" = 1 ] && echo ' (dry run)')"
+say "log $LOG"
+
+ARGS=(
+  -rlt                      # folders, symlinks as links, times
+  --perms --chmod=go-rwx    # the copies are readable only by the server's user
+  -e "${SSH[*]}" --rsync-path="$REMOTE_RSYNC"
+  -x                        # stay on the disk of the source folder
+  --delete --delete-during  # mirror deletions, but...
+  --backup --backup-dir="../changed/$DAY"   # ...move replaced and deleted files here (relative to home/)
+  --filter="merge $FILTER"
+  --partial-dir=.rsync-partial
+  --human-readable --stats
+  --log-file="$LOG"
+)
+[ "$DRY" = 1 ] && ARGS+=(--dry-run)
+
+# keep the computer awake while copying
+AWAKE=(env)
+if command -v caffeinate >/dev/null 2>&1; then
+  AWAKE=(caffeinate -i)
+elif command -v systemd-inhibit >/dev/null 2>&1 && systemd-inhibit --what=sleep true >/dev/null 2>&1; then
+  AWAKE=(systemd-inhibit --what=sleep --who=backup-home "--why=backup running")
+fi
+
+if [ "$PROGRESS" = 1 ]; then
+  # whole-backup progress and each file's name on stdout; the full file list
+  # first, so the percentage is of the whole backup
+  ARGS+=(--info=progress2,name1 --no-inc-recursive --outbuf=L)
+  "${AWAKE[@]}" "$RSYNC" "${ARGS[@]}" "$SOURCE/" "$SERVER:$FOLDER/home/" 2>> "$LOG"
+else
+  "${AWAKE[@]}" "$RSYNC" "${ARGS[@]}" "$SOURCE/" "$SERVER:$FOLDER/home/" >> "$LOG" 2>&1
+fi
+rc=$?
+
+# rsync 23/24: some files could not be read or vanished while copying (open
+# databases, files macOS protects). The rest is copied.
+case $rc in
+  0)     result="ok" ;;
+  23|24) result="ok, some files skipped (rsync $rc: see the log)" ;;
+  *)     result="FAILED (rsync exit $rc: see the log)" ;;
+esac
+
+if [ "$DRY" = 0 ]; then
+  # remove the day folders in changed/ older than KEEP_DAYS, and note how this run ended
+  echo "$(date '+%F %T') $result, log $LOG" | "${SSH[@]}" "$SERVER" "cat > '$FOLDER/last-run.txt'
+    find '$FOLDER/changed' -mindepth 1 -maxdepth 1 -type d -name '????-??-??' -mtime +$KEEP_DAYS -print -exec rm -rf {} +" 2>>"$LOG" |
+    sed 's/^/pruned /' >> "$LOG"
+fi
+
+say "finished: $result"
+grep -E '^Total transferred file size|^Number of regular files transferred|^Number of deleted files' "$LOG" | tail -3
+if [ "$MAC" = 1 ] && [ "$rc" = 23 ] && grep -q 'Operation not permitted' "$LOG"; then
+  echo "macOS protects some folders, such as Mail, Messages and Safari. To include them, turn on Full Disk"
+  echo "Access for your terminal app in System Settings > Privacy & Security, and run the backup again."
+fi
+notify "Backup $result"
+case $rc in 0|23|24) exit 0 ;; *) exit "$rc" ;; esac

@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""backup-home-tui: runs backup-home and shows its progress full screen.
+
+    backup-home-tui        run a backup
+    backup-home-tui -n     dry run: check what would be copied, copy nothing
+
+Keys: q (or Ctrl-C) stops the backup after you confirm with y; when it has
+ended, any key leaves. The backup itself is backup-home --progress, which must
+be in the same folder as this file: its settings, its log and its rules are the
+same as when it runs on its own. See backup-home --help for the settings; when
+one is missing, this tells you which and how to set it.
+
+Needs Python 3.7 or newer, and nothing else.
+Created by Angel Leon (@gubatron). MIT License.
+"""
+
+import curses
+import os
+import queue
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+ENGINE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "backup-home")
+
+PROGRESS = re.compile(
+    r"^\s*([\d.,]+[KMGTP]?B?)\s+(\d+)%\s+([\d.,]+[KMGTP]?B/s)\s+([\d:?]+)"
+    r"(?:\s+\(xfr#(\d+),\s*(?:to|ir)-chk=(\d+)/(\d+)\))?"
+)
+SAY = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) (.*)$")
+UNITS = {"": 1, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12, "P": 1e15}
+
+SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+EIGHTHS = " ▏▎▍▌▋▊▉█"
+SPARK = "▁▂▃▄▅▆▇█"
+
+# Big digits, 5 rows high and 4 wide; the percent sign is 5 wide.
+FONT = {
+    "0": ["▄██▄", "█  █", "█  █", "█  █", "▀██▀"],
+    "1": [" ▄█ ", "▀ █ ", "  █ ", "  █ ", "▄▄█▄"],
+    "2": ["▄██▄", "   █", " ▄█▀", "█▀  ", "████"],
+    "3": ["▄██▄", "   █", " ██ ", "   █", "▀██▀"],
+    "4": ["█  █", "█  █", "████", "   █", "   █"],
+    "5": ["████", "█   ", "███▄", "   █", "███▀"],
+    "6": ["▄██▄", "█   ", "███▄", "█  █", "▀██▀"],
+    "7": ["████", "   █", "  █ ", " █  ", " █  "],
+    "8": ["▄██▄", "█  █", "▄██▄", "█  █", "▀██▀"],
+    "9": ["▄██▄", "█  █", "▀███", "   █", "▀██▀"],
+    "%": ["▄▄  ▄▀", "▀▀ ▄▀ ", "  ▄▀  ", " ▄▀ ▄▄", "▄▀  ▀▀"],
+    ".": [" ", " ", " ", " ", "▄"],
+}
+
+# A cyan → violet → pink sweep in the 256-colour palette, and a fallback.
+GRADIENT_256 = [51, 45, 39, 33, 63, 99, 135, 171, 207, 213]
+GRADIENT_8 = [curses.COLOR_CYAN, curses.COLOR_BLUE, curses.COLOR_MAGENTA]
+
+
+def big_width(text, scale=1):
+    return sum((len(FONT[c][0]) + 1) * scale for c in text) - scale
+
+
+def to_bytes(text):
+    m = re.match(r"([\d.,]+)\s*([KMGTP]?)", text.replace(",", ""))
+    return float(m.group(1)) * UNITS[m.group(2)] if m else 0.0
+
+
+def human(n):
+    for unit in ["B", "KB", "MB", "GB", "TB"]:
+        if n < 1000 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1000
+    return f"{n:.1f} TB"
+
+
+def clock(seconds):
+    seconds = int(max(0, seconds))
+    h, rest = divmod(seconds, 3600)
+    m, s = divmod(rest, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def squeeze(text, width):
+    """`text` cut to `width` columns, the middle replaced by an ellipsis."""
+    if width <= 1:
+        return ""
+    if len(text) <= width:
+        return text
+    keep = width - 1
+    return text[: keep // 2] + "…" + text[len(text) - (keep - keep // 2):]
+
+
+class Run:
+    """What the engine has said so far."""
+
+    def __init__(self, dry):
+        self.dry = dry
+        self.phase = "Connecting to the server"
+        self.pct = 0
+        self.done_bytes = 0.0
+        self.rate = 0.0
+        self.eta = ""
+        self.xfr = 0
+        self.left = None
+        self.total = None
+        self.file = ""
+        self.messages = []
+        self.rates = []
+        self.started = time.time()
+        self.ended = None
+        self.result = None
+        self.code = None
+        self.stats = {}
+        self.target = ""
+        self.log = ""
+
+    def take(self, line):
+        line = line.rstrip()
+        if not line:
+            return
+        m = PROGRESS.match(line)
+        if m:
+            self.phase = "Copying" if not self.dry else "Checking"
+            self.done_bytes = to_bytes(m.group(1))
+            self.pct = int(m.group(2))
+            self.rate = to_bytes(m.group(3))
+            self.eta = m.group(4)
+            if m.group(5):
+                self.xfr = int(m.group(5))
+                self.left, self.total = int(m.group(6)), int(m.group(7))
+            return
+        m = SAY.match(line)
+        if m:
+            text = m.group(2)
+            self.messages = (self.messages + [text])[-3:]
+            if text.startswith("backup of "):
+                self.target = text[len("backup of "):]
+                self.phase = "Looking for changes"
+            elif text.startswith("log "):
+                self.log = text[len("log "):]
+            elif text.startswith("finished: "):
+                self.result = text[len("finished: "):]
+            elif text.startswith("ERROR"):
+                self.result = text
+            return
+        if ":" in line and line.split(":", 1)[0] in (
+            "Number of files", "Number of regular files transferred", "Number of deleted files",
+            "Total file size", "Total transferred file size",
+        ):
+            key, value = line.split(":", 1)
+            self.stats[key] = value.strip()
+            return
+        if line.startswith(("sent ", "total size", "Number of", "Total ", "Literal", "Matched", "File list", "rsync error")):
+            return
+        if line.startswith("deleting "):
+            self.file = line
+        elif not line.endswith("/"):
+            self.file = line
+
+    def sample(self):
+        self.rates = (self.rates + [self.rate])[-240:]
+
+
+def reader(stream, out):
+    buf = b""
+    while True:
+        chunk = stream.read1(65536) if hasattr(stream, "read1") else stream.read(65536)
+        if not chunk:
+            break
+        buf += chunk
+        parts = re.split(rb"[\r\n]", buf)
+        buf = parts.pop()
+        for part in parts:
+            out.put(part.decode("utf-8", "replace"))
+    if buf:
+        out.put(buf.decode("utf-8", "replace"))
+    out.put(None)
+
+
+class Screen:
+    def __init__(self, win):
+        self.win = win
+        curses.curs_set(0)
+        curses.start_color()
+        try:
+            curses.use_default_colors()
+            bg = -1
+        except curses.error:
+            bg = curses.COLOR_BLACK
+        self.many = curses.COLORS >= 256
+        grad = GRADIENT_256 if self.many else GRADIENT_8
+        self.grad = []
+        for i, c in enumerate(grad):
+            curses.init_pair(10 + i, c, bg)
+            self.grad.append(curses.color_pair(10 + i))
+        dim = 240 if self.many else curses.COLOR_WHITE
+        curses.init_pair(1, dim, bg)
+        curses.init_pair(2, curses.COLOR_GREEN, bg)
+        curses.init_pair(3, curses.COLOR_RED, bg)
+        curses.init_pair(4, curses.COLOR_YELLOW, bg)
+        curses.init_pair(5, 231 if self.many else curses.COLOR_WHITE, bg)
+        curses.init_pair(6, 236 if self.many else curses.COLOR_BLACK, bg)
+        self.dim = curses.color_pair(1)
+        self.ok = curses.color_pair(2) | curses.A_BOLD
+        self.bad = curses.color_pair(3) | curses.A_BOLD
+        self.warn = curses.color_pair(4) | curses.A_BOLD
+        self.bright = curses.color_pair(5) | curses.A_BOLD
+        self.track = curses.color_pair(6)
+
+    def put(self, y, x, text, attr=0):
+        h, w = self.win.getmaxyx()
+        if y < 0 or y >= h or x >= w:
+            return
+        text = text[: max(0, w - x - (1 if y == h - 1 else 0))]
+        try:
+            self.win.addstr(y, x, text, attr)
+        except curses.error:
+            pass
+
+    def colour(self, frac):
+        return self.grad[min(len(self.grad) - 1, max(0, int(frac * len(self.grad))))]
+
+    def frame(self, y, x, h, w, title=""):
+        self.put(y, x, "╭" + "─" * (w - 2) + "╮", self.dim)
+        for i in range(1, h - 1):
+            self.put(y + i, x, "│", self.dim)
+            self.put(y + i, x + w - 1, "│", self.dim)
+        self.put(y + h - 1, x, "╰" + "─" * (w - 2) + "╯", self.dim)
+        if title:
+            self.put(y, x + 2, f" {title} ", self.bright)
+
+    def big(self, y, x, text, tick, scale=1):
+        width = big_width(text, scale)
+        for row in range(5):
+            cx = x
+            for c in text:
+                glyph = "".join(ch * scale for ch in FONT[c][row])
+                for i, ch in enumerate(glyph):
+                    if ch != " ":
+                        frac = ((cx + i - x) / max(1, width) + tick * 0.02) % 1.0
+                        self.put(y + row, cx + i, ch, self.colour(frac) | curses.A_BOLD)
+                cx += len(glyph) + scale
+        return width
+
+    def bar(self, y, x, w, frac, tick, live):
+        cells = frac * w
+        full = int(cells)
+        part = int((cells - full) * 8)
+        shine = (tick * 2) % (w + 12) - 6
+        for row in range(2):
+            for i in range(w):
+                if i < full:
+                    attr = self.colour(i / max(1, w - 1)) | curses.A_BOLD
+                    ch = "█"
+                    if live and abs(i - shine) <= 1:
+                        attr = self.bright
+                    self.put(y + row, x + i, ch, attr)
+                elif i == full and part:
+                    self.put(y + row, x + i, EIGHTHS[part], self.colour(i / max(1, w - 1)) | curses.A_BOLD)
+                else:
+                    self.put(y + row, x + i, "░", self.track)
+
+    def spark(self, y, x, w, rates):
+        data = rates[-w:]
+        top = max(data) if data and max(data) > 0 else 1
+        for i, r in enumerate(data):
+            level = min(7, int(r / top * 7.999))
+            self.put(y, x + w - len(data) + i, SPARK[level], self.colour(level / 7))
+
+    def draw(self, run, tick, asking):
+        win = self.win
+        win.erase()
+        h, w = win.getmaxyx()
+        if h < 12 or w < 50:
+            self.put(0, 0, f"backup-home {run.pct}%  {human(run.done_bytes)}  {human(run.rate)}/s", self.bright)
+            self.put(1, 0, "make the window bigger for the full view", self.dim)
+            win.refresh()
+            return
+        live = run.code is None
+        # title
+        title = " ◆ backup-home "
+        self.put(0, 0, " " * w, curses.A_REVERSE | self.colour(0.5))
+        self.put(0, 1, title, curses.A_REVERSE | curses.A_BOLD | self.colour(0.5))
+        badge = " DRY RUN " if run.dry else ""
+        target = squeeze(run.target or "your home folder → server", w - len(title) - len(badge) - 6)
+        self.put(0, len(title) + 2, target, curses.A_REVERSE | self.colour(0.5))
+        if badge:
+            self.put(0, w - len(badge) - 1, badge, curses.A_REVERSE | self.warn)
+
+        y = 2
+        # the phase, with a spinner while it runs
+        if run.result is not None:
+            good = run.code in (0, None) and not run.result.startswith(("FAILED", "ERROR", "stopped"))
+            mark, attr = ("✔", self.ok) if good else ("✖", self.bad)
+            self.put(y, 2, f"{mark} {run.result}", attr)
+        else:
+            self.put(y, 2, SPIN[tick % len(SPIN)], self.colour((tick % 20) / 20) | curses.A_BOLD)
+            self.put(y, 4, run.phase + ("…" if run.phase != "Copying" else ""), self.bright)
+        elapsed = (run.ended or time.time()) - run.started
+        self.put(y, w - 18, f"elapsed {clock(elapsed):>8}", self.dim)
+
+        # the big percentage
+        y += 2
+        if h >= 24:
+            text = f"{run.pct}%"
+            scale = 2 if big_width(text, 2) + 8 <= w else 1
+            width = big_width(text, scale)
+            self.big(y, max(2, (w - width) // 2), text, tick if live else 0, scale)
+            y += 6
+        else:
+            self.put(y, 2, f"{run.pct}%", self.bright)
+            y += 2
+
+        # the bar
+        self.frame(y, 1, 4, w - 2)
+        self.bar(y + 1, 3, w - 6, run.pct / 100, tick, live and run.phase in ("Copying", "Checking"))
+        y += 5
+
+        # the numbers
+        files = "—"
+        if run.total:
+            files = f"{run.total - run.left:,} / {run.total:,}"
+        eta = run.eta if run.eta and "?" not in run.eta else "—"
+        cells = [
+            ("Copied", human(run.done_bytes)),
+            ("Speed", f"{human(run.rate)}/s" if live else "—"),
+            ("Time left", eta if live else "—"),
+            ("Files checked", files),
+            ("Files sent", f"{run.xfr:,}"),
+        ]
+        col = max(16, (w - 4) // len(cells))
+        for i, (label, value) in enumerate(cells):
+            cx = 2 + i * col
+            if cx + 10 > w:
+                break
+            self.put(y, cx, label.upper(), self.dim)
+            self.put(y + 1, cx, value, self.bright)
+        y += 3
+
+        # speed over time
+        if h >= y + 6:
+            self.frame(y, 1, 3, w - 2, "speed")
+            self.spark(y + 1, 3, w - 6, run.rates)
+            y += 4
+
+        # the file being sent
+        self.put(y, 2, "▸ ", self.colour(0.9) | curses.A_BOLD)
+        self.put(y, 4, squeeze(run.file or "", w - 6), curses.A_NORMAL)
+        y += 2
+
+        # the summary when it has ended
+        if run.code is not None and run.stats and y < h - 2:
+            for key in ("Number of files", "Number of regular files transferred", "Number of deleted files", "Total transferred file size"):
+                if key in run.stats and y < h - 2:
+                    self.put(y, 4, f"{key}: ", self.dim)
+                    self.put(y, 4 + len(key) + 2, run.stats[key], self.bright)
+                    y += 1
+
+        # footer
+        if asking:
+            foot, attr = " Stop the backup? y = stop, any other key = keep going ", curses.A_REVERSE | self.warn
+        elif run.code is None:
+            foot, attr = " q stop ", self.dim
+        else:
+            foot, attr = " press any key to leave ", curses.A_REVERSE | self.ok
+        self.put(h - 1, 1, foot, attr)
+        log = run.log or ""
+        if log:
+            self.put(h - 1, len(foot) + 3, squeeze("log " + log, w - len(foot) - 5), self.dim)
+        win.refresh()
+
+
+def main(win, dry):
+    args = [ENGINE, "--progress"] + (["-n"] if dry else [])
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+    lines = queue.Queue()
+    threading.Thread(target=reader, args=(proc.stdout, lines), daemon=True).start()
+    run = Run(dry)
+    screen = Screen(win)
+    win.nodelay(True)
+    tick, asking, stopped, last_sample = 0, False, False, 0.0
+    while True:
+        try:
+            while True:
+                line = lines.get_nowait()
+                if line is None:
+                    break
+                run.take(line)
+        except queue.Empty:
+            pass
+        if run.code is None and proc.poll() is not None:
+            run.code = proc.returncode
+            run.ended = time.time()
+            if stopped:
+                run.result = "stopped: the backup was interrupted, run it again to finish"
+            elif run.result is None:
+                run.result = f"FAILED (exit {run.code})"
+            if run.code in (0,) and not run.result.startswith(("FAILED", "ERROR")):
+                run.pct = 100 if run.pct >= 99 or not run.total else run.pct
+        if time.time() - last_sample >= 1.0:
+            if run.code is None:
+                run.sample()
+            last_sample = time.time()
+        screen.draw(run, tick, asking)
+        try:
+            key = win.getch()
+        except KeyboardInterrupt:
+            key = ord("q")
+        if key != -1:
+            if run.code is not None:
+                if key != curses.KEY_RESIZE:
+                    return run
+            elif asking:
+                asking = False
+                if key in (ord("y"), ord("Y")):
+                    stopped = True
+                    try:
+                        os.killpg(proc.pid, signal.SIGINT)
+                    except ProcessLookupError:
+                        pass
+            elif key in (ord("q"), ord("Q"), 3):
+                asking = True
+        tick += 1
+        time.sleep(0.08)
+
+
+if __name__ == "__main__":
+    if any(a in ("-h", "--help") for a in sys.argv[1:]):
+        print(__doc__.strip())
+        sys.exit(0)
+    bad = [a for a in sys.argv[1:] if a not in ("-n", "--dry-run")]
+    if bad:
+        print(f"unknown option: {bad[0]} (try --help)", file=sys.stderr)
+        sys.exit(2)
+    dry = any(a in ("-n", "--dry-run") for a in sys.argv[1:])
+    # Before the screen is taken over, so that what to set up can be read calmly.
+    try:
+        ready = subprocess.run([ENGINE, "--check"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    except OSError as error:
+        sys.exit(f"backup-home-tui: cannot run {ENGINE} ({error.strerror}). Put both files in the same folder.")
+    if ready.returncode:
+        sys.exit(ready.returncode)
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        sys.exit("backup-home-tui needs a terminal. For cron and scripts use backup-home.")
+    os.environ.setdefault("ESCDELAY", "25")
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    result = curses.wrapper(main, dry)
+    print(f"backup-home: {result.result}")
+    if result.log:
+        print(f"log: {result.log}")
+    sys.exit(0 if result.code in (0,) else 1)
