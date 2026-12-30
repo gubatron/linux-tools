@@ -25,13 +25,6 @@ import time
 import argparse
 
 
-def zeroPad(number):
-    number = int(number)
-    if number < 10:
-        return '0'+str(number)
-    return str(number)
-
-
 def getOldBackups(backups_dir_path, max_days_to_keep):
     """
     Retrieve a list of paths that are considered old
@@ -55,7 +48,7 @@ def backupTGZ(backup_name, backup_source_path, backup_destination_path):
     Given a backup_name, backup source path (usually a folder e.g. /var/lib/mysql) this will
     copy the source folder or source file into the backup_destination_path
     tar it, gzip it under
-    backup_destination_path/backup_name.YYYY-MM-DD-at-HH-MM.tar.gz
+    backup_destination_path/backup_name.YYYY-MM-DD-at-HH-MM-SS.tar.gz
 
     If you invoke for example
     backupTGZ('mysql','/var/lib/mysql','/mnt/mysql_backups')
@@ -67,9 +60,8 @@ def backupTGZ(backup_name, backup_source_path, backup_destination_path):
     # remove trailing slashes off everything
     (backup_name, backup_source_path, backup_destination_path) = [x.rstrip(
         '/') for x in (backup_name, backup_source_path, backup_destination_path)]
-    t = time.gmtime()
-    untarred_destination_name = backup_name + '.' + str(t[0]) + '-' + str(zeroPad(t[1])) + '-' + str(
-        zeroPad(t[2])) + '-at-' + zeroPad(t[3]) + '-' + zeroPad(t[4]) + '-' + zeroPad(5)
+    untarred_destination_name = backup_name + \
+        time.strftime('.%Y-%m-%d-at-%H-%M-%S', time.gmtime())
 
     cmd = 'cp -R -a ' + backup_source_path + ' ' + \
         backup_destination_path + os.path.sep + untarred_destination_name
